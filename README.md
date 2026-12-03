@@ -60,6 +60,22 @@ py -3.12 -m venv .venv
 
 ## 验证状态与限制
 
+### 离线 CI 与本地复现
+
+Windows CI 在 push 到 main、Pull Request 或手动触发时运行，使用 Windows Server 2022、Python 3.12 x64、离屏 Qt。安装依赖阶段需要联网；测试阶段使用 fake/mock，不进行真实校园网认证或代理写入。
+
+在已安装依赖的 Python 3.12 环境中，从仓库根目录执行：
+
+```powershell
+python ci/run_offline.py --timeout 300
+```
+
+脚本每轮创建独立系统临时目录，隔离 APPDATA/LOCALAPPDATA，关闭 pytest 缓存及第三方插件自动加载；pytest 主进程通过 Python audit hook 拦截网络连接、DNS、netsh 与注册表写入，替换真实 keyring 入口。现有生命周期子进程只运行 stub 控制器。这是防误操作检查，不是针对恶意代码或原生 DLL 的网络沙箱。
+
+通过条件为测试子进程实际退出 0，输出 `OFFLINE_PROCESS_EXIT=0` 和 `OFFLINE_PASS`；进度 100% 不算完成。全套测试 300 秒超时返回 124 并终止本轮子进程树，生命周期子进程另有 15 秒超时；CI 测试步骤 6 分钟、整项 job 15 分钟兜底。依赖按 requirements.txt 版本范围安装，具体解析版本可能变化，CI 不等同于固定版本可复现构建。
+
+详细人工验证步骤和未测边界见 [v0.1.2 实机验收清单](release/ACCEPTANCE-v0.1.2.md)。新增 workflow 在首次推送并实际运行前，不应标记为“GitHub CI 已通过”。
+
 源码版曾在 Windows 10 x64、CSUST-Student、Clash for Windows 上实测通过。已发布的 v0.1.0 便携版通过程序入口与 Windows 凭据后端自检，完整用户验收尚未记录。
 
 v0.1.1 测试版增加了后台任务安全退出、认证会话清理和长期运行内存限制。历史测试退出挂起在独立临时目录中未复现；77 项离线回归通过并确认进程退出码为 0，包括检测/认证进行中退出和任务异常场景。便携包解压校验、自检及隔离配置下实际窗口启动关闭均通过。测试不访问真实校园网、不提交真实凭据、不修改系统代理。截至 2026-11-15，使用者反馈目前未发现问题，持续使用测试仍在进行；尚不能视为所有真实网络、睡眠唤醒及长期运行场景已验收。详见 [v0.1.1 发布说明](release/RELEASE_NOTES-v0.1.1.md)。
