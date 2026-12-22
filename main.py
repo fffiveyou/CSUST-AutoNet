@@ -25,10 +25,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def packaged_self_test() -> int:
-    """Validate packaged Qt imports and the Windows Credential backend."""
+    """Check packaged dependencies, including TLS setup, without network I/O."""
 
     try:
+        import ssl
+
+        import requests
         from keyring.backends.Windows import WinVaultKeyring
+
+        # Exercise both the runtime's TLS initialization and Requests' CA file.
+        ssl.create_default_context(cafile=requests.certs.where())
+
         from proxy.base import create_proxy_adapter, proxy_catalog
 
         for key, _label, supported in proxy_catalog():

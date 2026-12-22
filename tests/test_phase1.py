@@ -187,10 +187,22 @@ def test_background_argument_parser() -> None:
     assert packaged_self_test() == 0
 
 
+def test_packaged_self_test_rejects_missing_tls_data(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ssl
+
+    from main import packaged_self_test
+
+    def missing_tls_data(*args, **kwargs):
+        raise FileNotFoundError("missing TLS resource")
+
+    monkeypatch.setattr(ssl, "create_default_context", missing_tls_data)
+    assert packaged_self_test() == 1
+
+
 def test_pyside_window_smoke_and_background_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("PySide6")
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
-    from PySide6.QtWidgets import QApplication, QLineEdit
+    from PySide6.QtWidgets import QApplication, QLineEdit, QSystemTrayIcon
     from ui.main_window import MainWindow
 
     application = QApplication.instance() or QApplication([])
@@ -222,13 +234,30 @@ def test_pyside_window_smoke_and_background_mode(tmp_path: Path, monkeypatch: py
     window.start(background=True)
     application.processEvents()
     assert not window.isVisible()
-    window.show_normal()
+    window.tray.activated.emit(QSystemTrayIcon.ActivationReason.Trigger)
     application.processEvents()
     assert window.isVisible()
+    window.showMinimized()
+    application.processEvents()
+    assert window.isMinimized()
+    window.tray.activated.emit(QSystemTrayIcon.ActivationReason.DoubleClick)
+    application.processEvents()
+    assert window.isVisible() and not window.isMinimized()
+
+    # Simulate a native hide that didn't change QWidget.isVisible().
+    handle = window.windowHandle()
+    assert handle is not None
+    hidden = []
+    handle.visibleChanged.connect(lambda visible: hidden.append(not visible))
+    with monkeypatch.context() as patch:
+        patch.setattr(handle, "isExposed", lambda: False)
+        window.tray.activated.emit(QSystemTrayIcon.ActivationReason.Trigger)
+        application.processEvents()
+    assert True in hidden and window.isVisible()
     window.close()
     application.processEvents()
     assert not window.isVisible()
-    window.show_normal()
+    window.tray.contextMenu().actions()[0].trigger()
     application.processEvents()
     assert window.isVisible()
     assert controller.current_log_path().exists()

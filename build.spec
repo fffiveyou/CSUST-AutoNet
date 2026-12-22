@@ -1,15 +1,21 @@
 # PyInstaller onedir specification for the Windows portable release.
+import ssl
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_submodules
 
 hiddenimports = collect_submodules("keyring.backends") + collect_submodules("win32ctypes") + collect_submodules("proxy")
 
+# Some Python distributions ship a rejection list alongside ssl.py.
+# The frozen ssl module resolves it relative to its own __file__.
+reject_list = Path(ssl.__file__).with_name("codex-rejected-cas.pem")
+tls_data = [(str(reject_list), ".")] if reject_list.is_file() else []
+
 a = Analysis(
     ["main.py"],
     pathex=[],
     binaries=[],
-    datas=[],
+    datas=tls_data,
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},

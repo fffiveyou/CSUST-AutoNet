@@ -692,6 +692,13 @@ class MainWindow(QMainWindow):
             self.show_normal()
 
     def show_normal(self) -> None:
+        # The native window can be hidden while Qt still considers it visible.
+        # In that case show() alone is a no-op. Resync without closing the form.
+        handle = self.windowHandle()
+        if self.isVisible() and handle is not None and not handle.isExposed():
+            self.hide()
+        if self.isMinimized():
+            self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
         self.show()
         self.raise_()
         self.activateWindow()
