@@ -5,8 +5,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, QUrl, Signal, Slot
-from PySide6.QtGui import QAction, QCloseEvent, QDesktopServices
+from PySide6.QtCore import Qt, QPointF, QRectF, QObject, QRunnable, QThreadPool, QTimer, QUrl, Signal, Slot
+from PySide6.QtGui import QColor, QPainter, QPen, QAction, QCloseEvent, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QSystemTrayIcon,
     QTextEdit,
     QToolButton,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -83,6 +84,26 @@ class AuthenticationWorker(QRunnable):
             self.signals.failed.emit(f"认证执行异常：{type(exc).__name__}")
 
 
+class NetworkBanner(QGroupBox):
+    """Decorative signal arcs. Connection state is shown only by the labels."""
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.width() < 570:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        x, y = self.width() - 89, self.height() / 2 + 30
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(141, 241, 220, 180))
+        painter.drawEllipse(QPointF(x, y), 5, 5)
+        for radius in (22, 40, 58, 76):
+            pen = QPen(QColor(141, 241, 220, 215 - 2 * radius), 5)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.drawArc(QRectF(x-radius, y-radius, 2*radius, 2*radius), 38*16, 104*16)
+        painter.end()
+
+
 class MainWindow(QMainWindow):
     def __init__(self, controller: AppController) -> None:
         super().__init__()
@@ -103,34 +124,110 @@ class MainWindow(QMainWindow):
         self._monitor_timer = QTimer(self)
         self._monitor_timer.timeout.connect(self._scheduled_detect)
         self.setWindowTitle(APP_NAME)
-        self.resize(700, 760)
+        self.resize(724, 612)
         self._build_ui()
         self._build_tray()
         self._load_settings()
 
     def _group(self, title: str, layout) -> QGroupBox:
         group = QGroupBox(title)
+        layout.setContentsMargins(20, 34, 20, 16)
+        layout.setSpacing(11)
+        if isinstance(layout, QFormLayout):
+            layout.setHorizontalSpacing(18)
+            layout.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         group.setLayout(layout)
         return group
 
     def _build_ui(self) -> None:
         content = QWidget(self)
+        content.setObjectName("workspace")
         root = QVBoxLayout(content)
+        root.setContentsMargins(22, 20, 22, 18)
+        root.setSpacing(14)
+        self.setStyleSheet("""
+            QWidget#workspace, QWidget#tabPage, QScrollArea { background: #f2f6f9; }
+            #workspace QWidget { color: #183348; font-family: "Microsoft YaHei UI"; font-size: 14px; }
+            #workspace QGroupBox { background: white; border: 1px solid #dce6ed;
+                border-radius: 14px; margin-top: 4px; font-weight: bold; }
+            #workspace QGroupBox::title { subcontrol-origin: margin; left: 20px; top: 15px; }
+            #workspace QGroupBox#dashboard { background: qlineargradient(x1:0,y1:0,x2:1,y2:1,
+                stop:0 #102b42,stop:1 #165866); border: none; }
+            #dashboard QLabel { background: transparent; color: #c8dfe8; }
+            #workspace QLabel#brand { color: #91ead4; font-size: 13px; font-weight: bold; }
+            #workspace QLabel#network { color: white; font-size: 23px; font-weight: bold; }
+            #workspace QLabel#hint { color: #567082; }
+            QTabWidget::pane { border: none; }
+            #workspace QTabBar::tab { background: transparent; padding: 9px 17px;
+                margin-right: 5px; color: #536a7b; border-bottom: 3px solid transparent; }
+            #workspace QTabBar::tab:selected { color: #02776d; border-bottom-color: #058b7b; font-weight: bold; }
+            QTabBar::tab:hover { background: #e4f1f1; }
+            QLineEdit, QComboBox, QSpinBox, QTextEdit { background: #f8fafc;
+                border: 1px solid #cfdae2; border-radius: 7px; padding: 6px 9px;
+                selection-background-color:#117c73; selection-color:white; }
+            QComboBox QAbstractItemView { background:white; selection-background-color:#d8f2ec; selection-color:#123445; }
+            QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QTextEdit:focus { border-color: #008d7c; }
+            QPushButton, QToolButton { background: white; border: 1px solid #cbd9e2;
+                border-radius: 8px; padding: 8px 13px; }
+            QPushButton:hover, QToolButton:hover, QPushButton:focus, QToolButton:focus {
+                background: #e6f5f3; border-color: #319886; }
+            #workspace QPushButton#primary { background: #067d71; color: white; border-color: #067d71; }
+            #workspace QPushButton#primary:hover, #workspace QPushButton#primary:focus { background: #08685f; }
+            #workspace QPushButton:pressed, #workspace QToolButton:pressed { background: #c5e8e2; }
+            #workspace QPushButton:disabled, #workspace QToolButton:disabled {
+                background: #edf1f5; color: #8495a2; border-color:#dce5ec; }
+            QCheckBox { spacing: 8px; padding: 3px 0; }
+        """)
 
         status_layout = QFormLayout()
         self.status_label = QLabel("● 尚未检测")
         self.system_proxy_status_label = QLabel("● 尚未读取")
         self.monitor_label = QLabel("● 准备启动无代理直连监测")
-        status_layout.addRow("校园网状态：", self.status_label)
-        status_layout.addRow("Windows 系统代理：", self.system_proxy_status_label)
-        status_layout.addRow("自动监测：", self.monitor_label)
-        root.addWidget(self._group("校园网状态", status_layout))
+        dashboard = NetworkBanner()
+        dashboard.setObjectName("dashboard")
+        dashboard.setLayout(status_layout)
+        status_layout.setContentsMargins(23, 17, 23, 19)
+        status_layout.setSpacing(8)
+        brand = QLabel("CSUST   /   AutoNet")
+        brand.setObjectName("brand")
+        self.status_label.setObjectName("network")
+        for label in (self.status_label, self.monitor_label, self.system_proxy_status_label):
+            label.setWordWrap(True)
+        status_layout.addRow(brand)
+        status_layout.addRow(self.status_label)
+        status_layout.addRow("系统代理", self.system_proxy_status_label)
+        status_layout.addRow("自动监测", self.monitor_label)
+        root.addWidget(dashboard)
+
+        self.tabs = QTabWidget()
+        root.addWidget(self.tabs, 1)
+
+        def page(title):
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+            body = QWidget()
+            body.setObjectName("tabPage")
+            layout = QVBoxLayout(body)
+            layout.setContentsMargins(0, 9, 5, 4)
+            layout.setSpacing(10)
+            scroll.setWidget(body)
+            self.tabs.addTab(scroll, title)
+            return layout
+
+        account = page("校园网")
+        monitoring = page("监测与启动")
+        proxy = page("代理设置")
+        logs = page("运行日志")
 
         auth_layout = QFormLayout()
         self.username_edit = QLineEdit()
+        self.username_edit.setPlaceholderText("校园网账号")
         self.password_edit = QLineEdit()
+        self.password_edit.setPlaceholderText("校园网密码")
         self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
         password_row = QHBoxLayout()
+        password_row.setSpacing(8)
         password_row.addWidget(self.password_edit, 1)
         self.password_visibility_button = QToolButton()
         self.password_visibility_button.setText("显示")
@@ -145,7 +242,17 @@ class MainWindow(QMainWindow):
         auth_layout.addRow("账号：", self.username_edit)
         auth_layout.addRow("密码：", password_row)
         auth_layout.addRow("", self.auto_auth_check)
-        root.addWidget(self._group("校园网认证", auth_layout))
+        account.addWidget(self._group("登录信息", auth_layout))
+        tip = QLabel("连续检测到校园网登录页后只提交一次，失败时暂停自动认证。")
+        tip.setWordWrap(True)
+        tip.setObjectName("hint")
+        account.addWidget(tip)
+        self.latest_event = QLabel("最近事件  ·  应用已启动")
+        self.latest_event.setTextFormat(Qt.TextFormat.PlainText)
+        self.latest_event.setWordWrap(True)
+        self.latest_event.setStyleSheet("background:#e1f2ee; color:#186258; border-radius:9px; padding:12px;")
+        account.addWidget(self.latest_event)
+        account.addStretch()
 
         monitor_layout = QFormLayout()
         self.interval_spin = QSpinBox()
@@ -158,7 +265,7 @@ class MainWindow(QMainWindow):
         monitor_layout.addRow("", self.wifi_auto_connect_check)
         monitor_layout.addRow("Wi-Fi 配置：", self.wifi_profile_edit)
         monitor_layout.addRow("", QLabel("最低 30 秒；较小输入会自动纠正为 30。"))
-        root.addWidget(self._group("网络监测", monitor_layout))
+        monitoring.addWidget(self._group("网络监测", monitor_layout))
 
         proxy_layout = QFormLayout()
         self.proxy_management_check = QCheckBox("校园网重新认证时临时关闭 Windows 系统代理")
@@ -169,6 +276,7 @@ class MainWindow(QMainWindow):
         self.proxy_notice.setWordWrap(True)
         self.restore_proxy_check = QCheckBox("认证完成后恢复 Windows 系统代理原设置")
         proxy_file_row = QHBoxLayout()
+        proxy_file_row.setSpacing(8)
         self.proxy_path_edit = QLineEdit()
         self.proxy_path_edit.setReadOnly(True)
         self.proxy_browse_button = QPushButton("选择代理程序")
@@ -181,14 +289,16 @@ class MainWindow(QMainWindow):
         proxy_layout.addRow("支持状态：", self.proxy_notice)
         proxy_layout.addRow("代理程序：", proxy_file_row)
         proxy_layout.addRow("", self.restore_proxy_check)
-        root.addWidget(self._group("代理软件", proxy_layout))
+        proxy.addWidget(self._group("系统代理", proxy_layout))
+        proxy.addStretch()
 
         windows_layout = QVBoxLayout()
         self.autostart_check = QCheckBox("Windows 开机自动运行")
         self.minimize_check = QCheckBox("关闭窗口时最小化到系统托盘")
         windows_layout.addWidget(self.autostart_check)
         windows_layout.addWidget(self.minimize_check)
-        root.addWidget(self._group("Windows", windows_layout))
+        monitoring.addWidget(self._group("Windows", windows_layout))
+        monitoring.addStretch()
 
         action_layout = QHBoxLayout()
         self.save_button = QPushButton("保存设置")
@@ -197,15 +307,13 @@ class MainWindow(QMainWindow):
         self.retry_button = QPushButton("重新尝试认证")
         self.retry_button.setEnabled(False)
         self.exit_button = QPushButton("退出程序")
-        for button in (
-            self.save_button,
-            self.detect_button,
-            self.auth_button,
-            self.retry_button,
-            self.exit_button,
-        ):
+        self.save_button.setObjectName("primary")
+        action_layout.setSpacing(8)
+        action_layout.addWidget(self.exit_button)
+        action_layout.addStretch()
+        for button in (self.detect_button, self.auth_button, self.retry_button, self.save_button):
             action_layout.addWidget(button)
-        root.addWidget(self._group("操作", action_layout))
+        root.addLayout(action_layout)
 
         log_layout = QVBoxLayout()
         log_layout.addWidget(QLabel("日志保留：5 天（固定）"))
@@ -218,18 +326,12 @@ class MainWindow(QMainWindow):
         self.recent_events = QTextEdit()
         self.recent_events.setReadOnly(True)
         self.recent_events.document().setMaximumBlockCount(500)
-        self.recent_events.setMaximumHeight(100)
+        self.recent_events.setMinimumHeight(125)
         self.recent_events.setPlainText("应用已启动。当前不执行网络检测、认证或系统代理写入。")
         log_layout.addWidget(QLabel("最近事件："))
         log_layout.addWidget(self.recent_events)
-        root.addWidget(self._group("日志", log_layout))
-
-        root.addStretch(1)
-        scroll = QScrollArea(self)
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
-        scroll.setWidget(content)
-        self.setCentralWidget(scroll)
+        logs.addWidget(self._group("运行记录", log_layout))
+        self.setCentralWidget(content)
 
         self.proxy_combo.currentIndexChanged.connect(self._update_proxy_notice)
         self.password_visibility_button.toggled.connect(self._toggle_password_visibility)
@@ -580,6 +682,7 @@ class MainWindow(QMainWindow):
 
     def _event(self, text: str) -> None:
         self.recent_events.append(text)
+        self.latest_event.setText("最近事件  ·  " + text)
 
     def _tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (
