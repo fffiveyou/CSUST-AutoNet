@@ -38,6 +38,7 @@ from app.state_machine import AppState, StateMachineResult
 from network.models import DetectionResult, NetworkStatus
 from proxy.base import create_proxy_adapter, proxy_catalog
 from system.proxy_settings import WindowsSystemProxy
+from system.recovery import TrayHealth
 
 
 class NetworkCheckSignals(QObject):
@@ -109,6 +110,10 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.controller = controller
         self._allow_real_close = False
+        self.exit_reason = "unexpected"
+        self._tray_health = TrayHealth()
+        self._tray_check = QTimer(self)
+        self._tray_check.timeout.connect(self._check_tray)
         self._closing = False
         self._shutdown_timer = QTimer(self)
         self._shutdown_timer.setInterval(50)
@@ -703,8 +708,17 @@ class MainWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
+    def session_ending(self, manager) -> None:
+        self.exit_reason = "session_end"
+
+    def _check_tray(self) -> None:
+        if not self._closing:
+            self._tray_health.check(self.tray, self.controller.logger)
+
     def start(self, *, background: bool) -> None:
         self.tray.show()
+        if os.name == "nt" and QApplication.platformName() == "windows":
+            self._tray_check.start(15000)
         self._configure_monitor_timer()
         self._monitor_timer.start()
         if background:
@@ -720,6 +734,9 @@ class MainWindow(QMainWindow):
                 self.tray.showMessage(APP_NAME, "程序仍在系统托盘运行。", QSystemTrayIcon.MessageIcon.Information, 2500)
                 self._tray_hint_shown = True
             return
+        if self.exit_reason == "unexpected":
+            self.exit_reason = "window_close"
+        self._tray_check.stop()
         self._allow_real_close = True
         if self._thread_pool.activeThreadCount():
             event.ignore()
@@ -745,5 +762,6 @@ class MainWindow(QMainWindow):
             self.close()
 
     def quit_application(self) -> None:
+        self.exit_reason = "user_exit"
         self._allow_real_close = True
         self.close()
