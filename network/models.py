@@ -19,3 +19,5 @@ class DetectionResult:
     consecutive_public_failures: int
     message: str
     portal_url: str | None = field(default=None, repr=False)
+    cause: str = ""
+    proxy_status: str = "skip"

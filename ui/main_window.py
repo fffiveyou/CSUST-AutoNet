@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QPointF, QRectF, QObject, QRunnable, QThreadPool, QTimer, QUrl, Signal, Slot
@@ -34,6 +35,7 @@ from PySide6.QtWidgets import (
 
 from app.constants import APP_NAME, MIN_CHECK_INTERVAL
 from app.controller import AppController
+from app.incidents import Incidents
 from app.state_machine import AppState, StateMachineResult
 from network.models import DetectionResult, NetworkStatus
 from proxy.base import create_proxy_adapter, proxy_catalog
@@ -69,17 +71,20 @@ class AuthenticationSignals(QObject):
 
 
 class AuthenticationWorker(QRunnable):
-    """Run one explicit authentication cycle outside the UI thread."""
+    """Run one automatic or manual authentication outside the UI thread."""
 
-    def __init__(self, controller: AppController) -> None:
+    def __init__(self, controller: AppController, *, automatic: bool) -> None:
         super().__init__()
         self.controller = controller
+        self.automatic = automatic
         self.signals = AuthenticationSignals()
 
     @Slot()
     def run(self) -> None:
         try:
-            self.signals.completed.emit(self.controller.request_authentication())
+            result = (self.controller.request_authentication(automatic=True)
+                      if self.automatic else self.controller.request_authentication())
+            self.signals.completed.emit(result)
         except Exception as exc:
             self.controller.logger.error("Authentication worker failed: %s", type(exc).__name__)
             self.signals.failed.emit(f"认证执行异常：{type(exc).__name__}")
@@ -126,7 +131,15 @@ class MainWindow(QMainWindow):
         self._resume_monitor_after_auth = False
         self._thread_pool = QThreadPool(self)
         self._thread_pool.setMaxThreadCount(1)
+        self.incidents = Incidents()
+        self._backoff = False
+        self._quick_manual = False
+        self._quick_timer = QTimer(self)
+        self._quick_timer.setSingleShot(True)
+        self._quick_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._quick_timer.timeout.connect(self._quick_detect)
         self._monitor_timer = QTimer(self)
+        self._monitor_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._monitor_timer.timeout.connect(self._scheduled_detect)
         self.setWindowTitle(APP_NAME)
         self.resize(724, 612)
@@ -242,13 +255,13 @@ class MainWindow(QMainWindow):
         self.auto_auth_check = QCheckBox("启用自动认证")
         self.auto_auth_check.setEnabled(True)
         self.auto_auth_check.setToolTip(
-            "连续检测确认校园网登录页后自动提交一次；失败即暂停，不会连续重试。"
+            "连续两次直连失败并确认校园网登录页后自动提交一次，失败即暂停。"
         )
         auth_layout.addRow("账号：", self.username_edit)
         auth_layout.addRow("密码：", password_row)
         auth_layout.addRow("", self.auto_auth_check)
         account.addWidget(self._group("登录信息", auth_layout))
-        tip = QLabel("连续检测到校园网登录页后只提交一次，失败时暂停自动认证。")
+        tip = QLabel("连续两次直连失败且确认校园网登录页后，仅认证一次。失败后暂停。")
         tip.setWordWrap(True)
         tip.setObjectName("hint")
         account.addWidget(tip)
@@ -266,7 +279,11 @@ class MainWindow(QMainWindow):
         self.wifi_auto_connect_check = QCheckBox("检测前自动连接校园 Wi-Fi")
         self.wifi_profile_edit = QLineEdit()
         self.wifi_profile_edit.setPlaceholderText("CSUST-Student")
-        monitor_layout.addRow("检测间隔：", self.interval_spin)
+        monitor_layout.addRow("监测间隔上限：", self.interval_spin)
+        explanation = QLabel("联网时最长 60 秒检查一次，首次失败约 3 秒后复检。"
+                             "连接其他 Wi-Fi 或认证失败暂停时使用设定上限。")
+        explanation.setWordWrap(True)
+        monitor_layout.addRow(explanation)
         monitor_layout.addRow("", self.wifi_auto_connect_check)
         monitor_layout.addRow("Wi-Fi 配置：", self.wifi_profile_edit)
         monitor_layout.addRow("", QLabel("最低 30 秒；较小输入会自动纠正为 30。"))
@@ -321,7 +338,10 @@ class MainWindow(QMainWindow):
         root.addLayout(action_layout)
 
         log_layout = QVBoxLayout()
-        log_layout.addWidget(QLabel("日志保留：5 天（固定）"))
+        self.stats_label = QLabel(self.incidents.summary)
+        self.stats_label.setWordWrap(True)
+        log_layout.addWidget(self.stats_label)
+        log_layout.addWidget(QLabel("日志保留 5 天，恢复耗时从首次探测到异常开始计算。"))
         log_buttons = QHBoxLayout()
         self.view_log_button = QPushButton("查看今日日志")
         self.open_log_dir_button = QPushButton("打开日志文件夹")
@@ -332,7 +352,7 @@ class MainWindow(QMainWindow):
         self.recent_events.setReadOnly(True)
         self.recent_events.document().setMaximumBlockCount(500)
         self.recent_events.setMinimumHeight(125)
-        self.recent_events.setPlainText("应用已启动。当前不执行网络检测、认证或系统代理写入。")
+        self.recent_events.setPlainText("应用已启动，等待首次检测。")
         log_layout.addWidget(QLabel("最近事件："))
         log_layout.addWidget(self.recent_events)
         logs.addWidget(self._group("运行记录", log_layout))
@@ -497,29 +517,37 @@ class MainWindow(QMainWindow):
         self._schedule_network_check(manual=True)
 
     def _scheduled_detect(self) -> None:
-        self._schedule_network_check(manual=False)
+        if not self._quick_timer.isActive():
+            self._schedule_network_check(manual=False)
+
+    def _quick_detect(self) -> None:
+        self._schedule_network_check(manual=self._quick_manual)
 
     def _configure_monitor_timer(self) -> None:
-        interval_seconds = max(MIN_CHECK_INTERVAL, int(self.interval_spin.value()))
-        self._monitor_timer.setInterval(interval_seconds * 1000)
+        configured = max(MIN_CHECK_INTERVAL, int(self.interval_spin.value()))
+        paused = self.controller.state_machine.automatic_authentication_paused
+        interval_seconds = configured if self._backoff or paused else min(configured, 60)
+        if self._monitor_timer.interval() != interval_seconds * 1000:
+            self._monitor_timer.setInterval(interval_seconds * 1000)
         if self.controller.state_machine.automatic_authentication_paused:
             self.monitor_label.setText(
                 f"● 自动认证已暂停；网络监测继续运行（每 {interval_seconds} 秒）"
             )
         else:
-            self.monitor_label.setText(f"● 运行中（每 {interval_seconds} 秒，无代理直连）")
+            self.monitor_label.setText(f"● 运行中（每 {interval_seconds} 秒检测直连）")
 
     def _schedule_network_check(self, *, manual: bool) -> None:
         if self._closing:
             return
         if self._authentication_running:
             if manual:
-                self._event("手动认证正在进行，请等待系统代理恢复。")
+                self._event("认证正在进行，请等待系统代理恢复。")
             return
         if self._network_check_running:
             if manual:
                 self._event("网络检测正在进行，请稍候。")
             return
+        self._quick_timer.stop()
         self._network_check_running = True
         self._active_check_manual = manual
         self.detect_button.setEnabled(False)
@@ -547,9 +575,37 @@ class MainWindow(QMainWindow):
         machine_result = self.controller.process_detection(result)
         self._apply_state_machine_result(machine_result)
         self._refresh_system_proxy_status()
-        self._event(result.message)
-        self.statusBar().showMessage(result.message, 8000)
+        first_failure = self.incidents.started is None
+        self.incidents.observe(result, time.monotonic(), self.controller.logger)
+        self.stats_label.setText(self.incidents.summary)
+        self._backoff = result.cause == "other_wifi"
+        message = result.message
+        retry = (result.status is NetworkStatus.SUSPECTED_OFFLINE and result.cause != "associating")
+        if first_failure and result.cause in ("wifi_connection", "adapter_event", "associating"):
+            retry = True
+        if result.proxy_status == "failed" and result.status is NetworkStatus.CONNECTED:
+            retry = not self.incidents.proxy_down
+            self.status_label.setText("● 直连正常，代理待复检" if retry else "● 直连正常，代理路径异常")
+            message = ("直连正常，系统代理路径检测失败。"
+                       "请检查 Clash 是否运行、规则或节点是否可用。不会触发校园网认证。")
+        elif result.proxy_status == "partial":
+            message = "直连正常，部分检测地址经代理不可用。可检查分流规则和节点。"
+        elif result.cause == "adapter_event":
+            self.status_label.setText("● 无线网卡近期有异常")
+        elif result.cause == "wifi_connection":
+            self.status_label.setText("● Wi-Fi 连接异常")
+        elif result.cause == "other_wifi":
+            self.status_label.setText("● 当前连接其他 Wi-Fi")
+        elif result.cause == "portal":
+            self.status_label.setText("● 校园网需要认证")
         self._configure_monitor_timer()
+        if retry:
+            self._quick_manual = check_was_manual
+            self._quick_timer.start(2800)
+            self.monitor_label.setText("● 约 3 秒后复检")
+            message += " 约 3 秒后复检。"
+        self._event(message)
+        self.statusBar().showMessage(message, 8000)
         if (
             not check_was_manual
             and result.status is NetworkStatus.AUTH_REQUIRED
@@ -579,7 +635,7 @@ class MainWindow(QMainWindow):
             self.system_proxy_status_label.setText("● 读取失败")
             return
         if active:
-            self.system_proxy_status_label.setText("● 开启（网络检测仍会主动绕过）")
+            self.system_proxy_status_label.setText("● 开启（认证依据仅取直连结果）")
         else:
             self.system_proxy_status_label.setText("● 关闭")
 
@@ -607,10 +663,10 @@ class MainWindow(QMainWindow):
         self.retry_button.setEnabled(False)
         if automatic:
             self.monitor_label.setText("● 已确认登录页，正在自动认证一次")
-            self._event("已连续确认校园网登录页，开始单次自动认证。")
+            self._event("已确认校园网登录页，开始单次自动认证。")
         else:
             self.monitor_label.setText("● 正在执行单次手动认证")
-        worker = AuthenticationWorker(self.controller)
+        worker = AuthenticationWorker(self.controller, automatic=automatic)
         worker.signals.completed.connect(self._authentication_completed)
         worker.signals.failed.connect(self._authentication_failed)
         self._thread_pool.start(worker)
@@ -634,7 +690,12 @@ class MainWindow(QMainWindow):
     def _authentication_completed(self, result: StateMachineResult) -> None:
         if self._closing:
             return
+        source = "automatic" if self._authentication_automatic else "manual"
         self._finish_authentication_worker()
+        if result.state is AppState.CONNECTED and AppState.VERIFYING in result.transitions:
+            self._quick_timer.stop()
+            self.incidents.recover(time.monotonic(), self.controller.logger, source)
+            self.stats_label.setText(self.incidents.summary)
         self._apply_state_machine_result(result, from_authentication=True)
         self._event(result.message)
         self.statusBar().showMessage(result.message, 10000)
@@ -736,6 +797,7 @@ class MainWindow(QMainWindow):
             return
         if self.exit_reason == "unexpected":
             self.exit_reason = "window_close"
+        self._quick_timer.stop()
         self._tray_check.stop()
         self._allow_real_close = True
         if self._thread_pool.activeThreadCount():

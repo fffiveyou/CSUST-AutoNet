@@ -77,6 +77,12 @@ class NetworkDetector:
         self.failure_threshold = failure_threshold
         self.consecutive_public_failures = 0
         self._portal_candidate: str | None = None
+        self.passed_probes: list[ConnectivityProbe] = []
+
+    def reset(self):
+        self.consecutive_public_failures = 0
+        self._portal_candidate = None
+        self.passed_probes.clear()
 
     @staticmethod
     def _trusted_portal_url(url: str) -> str | None:
@@ -99,6 +105,7 @@ class NetworkDetector:
         return cls._trusted_portal_url(urljoin(requested_url, location)) if location else None
 
     def _public_internet_available(self, session: requests.Session) -> tuple[bool, str | None]:
+        self.passed_probes.clear()
         successes = 0
         remaining = len(PUBLIC_PROBES)
         portal_candidate: str | None = None
@@ -119,6 +126,7 @@ class NetworkDetector:
                 status_matches = response.status_code == probe.status_code
                 body_matches = probe.body is None or response.text.strip() == probe.body
                 if status_matches and body_matches:
+                    self.passed_probes.append(probe)
                     successes += 1
                     if successes >= PUBLIC_PROBE_REQUIRED_SUCCESSES:
                         return True, None

@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -14,6 +14,7 @@ from config.manager import ConfigManager, normalize_config
 from logutil.logger import setup_logging, today_log_path
 from network.csust_auth import Authenticator, CsustAuthenticator, MockAuthenticator, PortalEnvironment
 from network.detector import NetworkDetector
+from network.diagnostics import compare_proxy, recent_wifi_error
 from network.models import DetectionResult, NetworkStatus
 from proxy.base import create_proxy_adapter, proxy_catalog
 from system.autostart import AutostartError, AutostartManager
@@ -56,6 +57,7 @@ class AppController:
         self.logs_path = logs_path or Path(self.logger.handlers[0].directory)  # type: ignore[attr-defined]
         self.config = self.config_manager.load()
         self.network_detector = network_detector or NetworkDetector()
+        self.proxy_probe = compare_proxy
         self.wifi_connector = wifi_connector or WindowsWifiConnector()
         self.real_authenticator_factory = real_authenticator_factory
         self.real_proxy_adapter_factory = real_proxy_adapter_factory
@@ -73,7 +75,8 @@ class AppController:
             sleeper=lambda _seconds: None,
         )
         self.logger.info("Application started")
-        self.logger.info("Monitor interval: %s s", self.config["monitor_interval"])
+        self.logger.info("Monitor interval: %s s; configured limit: %s s",
+                         min(60, int(self.config["monitor_interval"])), self.config["monitor_interval"])
 
     def load_password(self) -> tuple[str, str | None]:
         username = str(self.config.get("username", ""))
@@ -109,7 +112,8 @@ class AppController:
             warnings.append(str(exc))
 
         self.logger.info("Settings saved")
-        self.logger.info("Monitor interval: %s s", self.config["monitor_interval"])
+        self.logger.info("Monitor interval: %s s; configured limit: %s s",
+                         min(60, int(self.config["monitor_interval"])), self.config["monitor_interval"])
         return SaveResult(dict(self.config), tuple(warnings))
 
     def current_log_path(self) -> Path:
@@ -117,6 +121,10 @@ class AppController:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch(exist_ok=True)
         return path
+
+    @staticmethod
+    def wifi_event() -> bool:
+        return recent_wifi_error()
 
     def check_network(self) -> DetectionResult:
         # A failed/in-progress check must not leave old portal evidence usable.
@@ -127,59 +135,48 @@ class AppController:
         )
         self.logger.info("Wi-Fi connection state: %s", wifi_result.state.value)
 
-        # Do not mistake Internet access through another Wi-Fi for a working
-        # campus connection, and do not count public-probe failures while
-        # Windows is still associating with the requested campus profile.
-        if wifi_result.state is WifiConnectState.OTHER_NETWORK:
-            result = DetectionResult(
-                NetworkStatus.NETWORK_UNAVAILABLE,
-                getattr(self.network_detector, "consecutive_public_failures", 0),
-                wifi_result.message,
-            )
-            self.logger.info(
-                "Direct network status: %s; campus probe skipped",
-                result.status.value,
-            )
-            return result
-        if wifi_result.state is WifiConnectState.CONNECT_REQUESTED:
-            result = DetectionResult(
-                NetworkStatus.SUSPECTED_OFFLINE,
-                getattr(self.network_detector, "consecutive_public_failures", 0),
-                f"{wifi_result.message} 请等待连接完成，不要重复点击。",
-            )
-            self.logger.info(
-                "Direct network status: %s; campus probe deferred",
-                result.status.value,
-            )
-            return result
-        if wifi_result.state is WifiConnectState.FAILED:
-            result = DetectionResult(
-                NetworkStatus.NETWORK_UNAVAILABLE,
-                getattr(self.network_detector, "consecutive_public_failures", 0),
-                wifi_result.message,
-            )
-            self.logger.info(
-                "Direct network status: %s; campus probe skipped",
-                result.status.value,
-            )
-            return result
+        if wifi_result.state in (WifiConnectState.OTHER_NETWORK, WifiConnectState.CONNECT_REQUESTED,
+                                 WifiConnectState.FAILED):
+            previous = getattr(self.network_detector, "consecutive_public_failures", 0)
+            if isinstance(self.network_detector, NetworkDetector):
+                self.network_detector.reset()
+            cause = {WifiConnectState.OTHER_NETWORK: "other_wifi",
+                     WifiConnectState.CONNECT_REQUESTED: "associating",
+                     WifiConnectState.FAILED: "wifi_connection"}[wifi_result.state]
+            pending = cause == "associating"
+            status = NetworkStatus.SUSPECTED_OFFLINE if pending else NetworkStatus.NETWORK_UNAVAILABLE
+            message = wifi_result.message + (" 请等待连接完成，不要重复点击。" if pending else "")
+            if cause == "wifi_connection" and self.wifi_event():
+                cause = "adapter_event"
+                message += " 近期有无线网卡错误记录，请检查网卡状态。"
+            self.logger.info("Direct network status: %s; campus probe skipped cause=%s", status.value, cause)
+            return DetectionResult(status, previous, message, cause=cause)
 
         result = self.network_detector.check()
+        if result.status is NetworkStatus.CONNECTED:
+            probes = getattr(self.network_detector, "passed_probes", ())
+            if probes and str(self.config.get("proxy_type", "none")) != "none":
+                try:
+                    path = self.proxy_probe(probes)
+                except Exception as exc:
+                    self.logger.warning("Proxy comparison unavailable: %s", type(exc).__name__)
+                    path = "skip"
+                result = replace(result, proxy_status=path)
+        elif result.status is NetworkStatus.AUTH_REQUIRED:
+            result = replace(result, cause="portal")
+        elif result.status is NetworkStatus.NETWORK_UNAVAILABLE:
+            if self.wifi_event():
+                result = replace(result, cause="adapter_event",
+                                 message="公网直连失败，近期有无线网卡错误记录。未确认登录页，不认证。")
+            else:
+                result = replace(result, cause="unconfirmed")
         self.logger.info(
-            "Direct network status: %s; consecutive failures: %s",
-            result.status.value,
-            result.consecutive_public_failures,
+            "Direct network status: %s; consecutive failures: %s; proxy_path=%s; cause=%s",
+            result.status.value, result.consecutive_public_failures, result.proxy_status,
+            result.cause or "none",
         )
-        if wifi_result.state not in {
-            WifiConnectState.DISABLED,
-            WifiConnectState.ALREADY_CONNECTED,
-        }:
-            result = DetectionResult(
-                result.status,
-                result.consecutive_public_failures,
-                f"{wifi_result.message} {result.message}",
-                result.portal_url,
-            )
+        if wifi_result.state is WifiConnectState.CONNECTED:
+            result = replace(result, message=f"{wifi_result.message} {result.message}")
         return result
 
     def invalidate_detection(self) -> None:
@@ -224,8 +221,12 @@ class AppController:
             (),
         )
 
-    def request_authentication(self) -> StateMachineResult:
-        """Run one user-triggered real authentication cycle after strict preflight."""
+    def request_authentication(self, *, automatic: bool = False) -> StateMachineResult:
+        """Run one bounded authentication cycle after strict preflight."""
+        source = "Automatic" if automatic else "Manual"
+        if automatic and self.state_machine.automatic_authentication_paused:
+            return self._manual_result("已暂停自动认证。")
+        self.logger.info("%s authentication requested", source)
 
         detection = self._last_detection
         detected_at = self._last_detection_at
@@ -300,10 +301,10 @@ class AppController:
             outcome = str(getattr(authenticator, "last_outcome", "UNAVAILABLE"))
             if not outcome.replace("_", "").isalnum():
                 outcome = "INVALID_DIAGNOSTIC_CODE"
-            self.logger.info("Manual authentication outcome: %s", outcome)
+            self.logger.info("%s authentication outcome: %s", source, outcome)
             http_status = getattr(authenticator, "last_http_status", None)
             if type(http_status) is int and 100 <= http_status <= 599:
-                self.logger.info("Manual authentication HTTP status: %s", http_status)
+                self.logger.info("%s authentication HTTP status: %s", source, http_status)
 
             if result.state is AppState.AUTH_STOPPED:
                 diagnostic_messages = {
@@ -331,7 +332,7 @@ class AppController:
                         result.transitions,
                     )
         except Exception as exc:
-            self.logger.error("Manual authentication setup failed: %s", type(exc).__name__)
+            self.logger.error("%s authentication setup failed: %s", source, type(exc).__name__)
             result = self._manual_result("认证准备失败；未确认有凭据提交。")
         finally:
             password = ""
@@ -343,11 +344,12 @@ class AppController:
                     self.logger.warning("Authentication session cleanup failed")
 
         self.logger.info(
-            "Manual authentication state: %s; auth failures: %s",
+            "%s authentication state: %s; auth failures: %s", source,
             result.state.value,
             result.failure_count,
         )
         if result.state is AppState.CONNECTED:
-            self._last_detection = None
-            self._last_detection_at = None
+            self.invalidate_detection()
+            if isinstance(self.network_detector, NetworkDetector):
+                self.network_detector.reset()
         return result
