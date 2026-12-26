@@ -4,6 +4,8 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import time
+from dataclasses import dataclass
 from xml.etree import ElementTree
 
 import requests
@@ -29,41 +31,71 @@ def local_proxy(server: str, scheme: str) -> str | None:
     return f"http://{host}:{match[1]}"
 
 
-def compare_proxy(probes, *, proxy=None, factory=create_direct_session) -> str:
-    """Compare only targets just verified directly. Never forward a portal URL."""
+@dataclass(frozen=True)
+class ProxyCheck:
+    attempts: int = 0
+    successes: int = 0
+    max_ms: int | None = None
+
+    @property
+    def status(self) -> str:
+        if self.attempts < 2:
+            return "skip"
+        if self.successes != self.attempts:
+            return "partial" if self.successes else "failed"
+        return "slow" if (self.max_ms or 0) >= 2000 else "ok"
+
+
+def _body_matches(response, expected: str | None) -> bool:
+    if expected is None:
+        return True
+    # Small fixed test string. A short first HTTP chunk is not the whole body.
+    body = bytearray()
+    for part in response.iter_content(128):
+        body.extend(part)
+        if len(body) > 128:
+            return False
+    return body.strip() == expected.encode()
+
+
+def measure_proxy(probes, *, proxy=None, factory=create_direct_session, clock=time.monotonic) -> ProxyCheck:
+    """Measure only recently verified public probes. No credentials or portal URLs."""
     if not probes:
-        return "skip"
+        return ProxyCheck()
     try:
         values = (proxy or WindowsSystemProxy()).capture().values
         if not values["ProxyEnable"].value or values["AutoConfigURL"].value:
-            return "skip"
+            return ProxyCheck()
         server = str(values["ProxyServer"].value or "")
     except (OSError, RuntimeError, KeyError):
-        return "skip"
+        return ProxyCheck()
 
-    count = 0
-    successes = 0
+    targets = []
+    for probe in probes:
+        scheme = probe.url.split(":", 1)[0]
+        endpoint = local_proxy(server, scheme)
+        if endpoint:
+            targets.append((probe, {scheme: endpoint}))
+    if len(targets) < 2:
+        return ProxyCheck()
+
+    times = []
     with factory() as session:
-        for probe in probes:
-            scheme = probe.url.split(":", 1)[0]
-            endpoint = local_proxy(server, scheme)
-            if not endpoint:
-                continue
-            count += 1
+        for probe, proxies in targets:
+            start = clock()
             try:
-                with session.get(probe.url, proxies={scheme: endpoint}, timeout=(1.5, 2),
+                with session.get(probe.url, proxies=proxies, timeout=(1.5, 5),
                                  allow_redirects=False, stream=True) as response:
-                    if response.status_code != probe.status_code:
-                        continue
-                    if probe.body is None or next(response.iter_content(128), b"").strip() == probe.body.encode():
-                        successes += 1
+                    if response.status_code == probe.status_code and _body_matches(response, probe.body):
+                        times.append(round((clock() - start) * 1000))
             except requests.RequestException:
                 continue
-    if count < 2:
-        return "skip"
-    if successes == count:
-        return "ok"
-    return "partial" if successes else "failed"
+    return ProxyCheck(len(targets), len(times), max(times, default=None))
+
+
+def compare_proxy(probes, *, proxy=None, factory=create_direct_session) -> str:
+    """Status-only interface for callers that do not need measurements."""
+    return measure_proxy(probes, proxy=proxy, factory=factory).status
 
 
 def intel_error_in_events(xml: bytes) -> bool:

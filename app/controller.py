@@ -14,7 +14,7 @@ from config.manager import ConfigManager, normalize_config
 from logutil.logger import setup_logging, today_log_path
 from network.csust_auth import Authenticator, CsustAuthenticator, MockAuthenticator, PortalEnvironment
 from network.detector import NetworkDetector
-from network.diagnostics import compare_proxy, recent_wifi_error
+from network.diagnostics import ProxyCheck, measure_proxy, recent_wifi_error
 from network.models import DetectionResult, NetworkStatus
 from proxy.base import create_proxy_adapter, proxy_catalog
 from system.autostart import AutostartError, AutostartManager
@@ -57,7 +57,7 @@ class AppController:
         self.logs_path = logs_path or Path(self.logger.handlers[0].directory)  # type: ignore[attr-defined]
         self.config = self.config_manager.load()
         self.network_detector = network_detector or NetworkDetector()
-        self.proxy_probe = compare_proxy
+        self.proxy_probe = measure_proxy
         self.wifi_connector = wifi_connector or WindowsWifiConnector()
         self.real_authenticator_factory = real_authenticator_factory
         self.real_proxy_adapter_factory = real_proxy_adapter_factory
@@ -157,11 +157,15 @@ class AppController:
             probes = getattr(self.network_detector, "passed_probes", ())
             if probes and str(self.config.get("proxy_type", "none")) != "none":
                 try:
-                    path = self.proxy_probe(probes)
+                    check = self.proxy_probe(probes)
                 except Exception as exc:
                     self.logger.warning("Proxy comparison unavailable: %s", type(exc).__name__)
-                    path = "skip"
-                result = replace(result, proxy_status=path)
+                    check = ProxyCheck()
+                result = replace(result, proxy_status=check.status, proxy_attempts=check.attempts,
+                                 proxy_successes=check.successes, proxy_max_ms=check.max_ms)
+                if check.attempts:
+                    self.logger.info("Proxy probes passed=%d/%d max_success_ms=%s",
+                                     check.successes, check.attempts, check.max_ms)
         elif result.status is NetworkStatus.AUTH_REQUIRED:
             result = replace(result, cause="portal")
         elif result.status is NetworkStatus.NETWORK_UNAVAILABLE:

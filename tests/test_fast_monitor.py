@@ -7,7 +7,7 @@ import requests
 
 from app.incidents import Incidents
 from network.detector import PUBLIC_PROBES
-from network.diagnostics import compare_proxy, intel_error_in_events, local_proxy
+from network.diagnostics import ProxyCheck, compare_proxy, intel_error_in_events, local_proxy, measure_proxy
 from network.models import DetectionResult as Result, NetworkStatus as Status
 from system.wifi import WifiConnectResult, WifiConnectState
 from test_phase6 import complete_portal_url, make_controller
@@ -154,10 +154,28 @@ def test_offscreen_quick_check_and_single_auto_login(tmp_path, monkeypatch):
         assert "断网 1 次" in window.stats_label.text()
         assert window._monitor_timer.interval() == 60000
         assert not window._quick_timer.isActive()
-        for _ in range(2):
-            window._network_check_completed(Result(Status.CONNECTED, 0, "ok", proxy_status="failed"))
+        failed = Result(Status.CONNECTED, 0, "ok", proxy_status="failed",
+                        proxy_attempts=2, proxy_successes=0)
+        slow = Result(Status.CONNECTED, 0, "ok", proxy_status="slow",
+                      proxy_attempts=2, proxy_successes=2, proxy_max_ms=3200)
+        ctrl.check_network = Mock(side_effect=[failed, failed, slow])
+        window._scheduled_detect()
+        for _ in range(600):
+            QTest.qWait(10)
+            if window.incidents.proxy_down:
+                break
+        assert ctrl.check_network.call_count == 2 and not window._quick_timer.isActive()
         assert "代理路径异常" in window.status_label.text()
         assert window.incidents.proxy_count == 1 and len(created) == 1
+        window._scheduled_detect()
+        for _ in range(250):
+            QTest.qWait(10)
+            if not window._network_check_running:
+                break
+        assert ctrl.check_network.call_count == 3 and "2/6" in window.stats_label.text()
+        assert "响应较慢" in window.status_label.text() and "3200 ms" in window.stats_label.text()
+        assert not window.incidents.proxy_down and not window._quick_timer.isActive()
+        assert len(created) == 1
         window._network_check_completed(Result(Status.NETWORK_UNAVAILABLE, 0, "other", cause="other_wifi"))
         assert window._monitor_timer.interval() == 360000
         window._network_check_completed(Result(Status.SUSPECTED_OFFLINE, 1, "first"))
@@ -177,7 +195,7 @@ def test_proxy_only_failure_and_unknown_network_stay_read_only(tmp_path):
     ctrl.network_detector = Mock(passed_probes=list(PUBLIC_PROBES[:2]))
     ctrl.network_detector.check.side_effect = [
         Result(Status.CONNECTED, 0, "ok"), Result(Status.NETWORK_UNAVAILABLE, 2, "unknown")]
-    ctrl.proxy_probe = Mock(return_value="failed")
+    ctrl.proxy_probe = Mock(return_value=ProxyCheck(2, 0))
     ctrl.wifi_event = lambda: False
     result = ctrl.check_network()
     assert result.status is Status.CONNECTED and result.proxy_status == "failed"
@@ -198,3 +216,65 @@ def test_manual_source_and_private_logs(tmp_path):
     assert "Manual authentication state: CONNECTED" in log
     assert "Automatic authentication" not in log
     assert "saved-password" not in log and "wlanuser" not in log
+
+
+@pytest.mark.parametrize("elapsed, expected", [(1999, "ok"), (2000, "slow"), (4210, "slow")])
+def test_proxy_latency_includes_split_body_without_confusing_slow_with_down(elapsed, expected):
+    proxy = Mock()
+    proxy.capture.return_value.values = {
+        k: SimpleNamespace(value=v) for k, v in
+        dict(ProxyEnable=1, AutoConfigURL=None, ProxyServer="127.0.0.1:7890").items()}
+    body = SimpleNamespace(status_code=200, iter_content=lambda _: [b"Microsoft ", b"Connect Test\n"])
+    get = Mock(side_effect=[nullcontext(body), nullcontext(SimpleNamespace(status_code=204))])
+    clock = iter([0, elapsed / 1000, 10, 10.1])
+    sample = measure_proxy(PUBLIC_PROBES[:2], proxy=proxy,
+                           factory=lambda: nullcontext(SimpleNamespace(get=get)),
+                           clock=lambda: next(clock))
+    assert sample == ProxyCheck(2, 2, elapsed) and sample.status == expected
+    assert all(call.kwargs["timeout"] == (1.5, 5) for call in get.call_args_list)
+
+
+def test_proxy_diagnostics_ignore_partial_configuration_and_bad_payload():
+    proxy = Mock()
+    values = {k: SimpleNamespace(value=v) for k, v in
+              dict(ProxyEnable=1, AutoConfigURL=None, ProxyServer="http=localhost:8090").items()}
+    proxy.capture.return_value.values = values
+    factory = Mock()
+    assert measure_proxy(PUBLIC_PROBES[:2], proxy=proxy, factory=factory).status == "skip"
+    factory.assert_not_called()
+    values["ProxyServer"].value = "localhost:8090"
+    body = SimpleNamespace(status_code=200, iter_content=lambda _: [b"Microsoft Connect Test", b"x"*128])
+    get = Mock(side_effect=[nullcontext(body), nullcontext(SimpleNamespace(status_code=204))])
+    sample = measure_proxy(PUBLIC_PROBES[:2], proxy=proxy,
+                           factory=lambda: nullcontext(SimpleNamespace(get=get)))
+    assert sample.status == "partial" and (sample.successes, sample.attempts) == (1, 2)
+
+
+def test_proxy_statistics_skip_unobserved_rounds_and_close_after_slow_recovery():
+    stats, log = Incidents(), Mock()
+    for i, sample in enumerate((ProxyCheck(), ProxyCheck(2, 0), ProxyCheck(2, 0),
+                                ProxyCheck(2, 1, 95), ProxyCheck(2, 2, 2000))):
+        stats.observe(Result(Status.CONNECTED, 0, "ok", proxy_status=sample.status,
+                             proxy_attempts=sample.attempts, proxy_successes=sample.successes,
+                             proxy_max_ms=sample.max_ms), i, log)
+    assert "3/8（37.5%）" in stats.summary and "2000 ms" in stats.summary
+    assert stats.proxy_count == 1 and not stats.proxy_down and "3.0 秒" in stats.last
+    stats.observe(Result(Status.CONNECTED, 0, "ok"), 6, log)
+    assert "3/8" in stats.summary and "2000 ms" not in stats.summary
+
+
+def test_slow_route_round_trip_through_controller_has_no_login_or_secrets(tmp_path):
+    ctrl, store, _, created, _ = make_controller(tmp_path)
+    ctrl.wifi_connector = Mock()
+    ctrl.wifi_connector.ensure_connected.return_value = WifiConnectResult(
+        WifiConnectState.ALREADY_CONNECTED, "ready")
+    ctrl.network_detector = Mock(passed_probes=list(PUBLIC_PROBES[:2]))
+    ctrl.network_detector.check.return_value = Result(Status.CONNECTED, 0, "ok")
+    ctrl.proxy_probe = Mock(return_value=ProxyCheck(2, 2, 3100))
+    result = ctrl.check_network()
+    ctrl.process_detection(result)
+    assert (result.proxy_status, result.proxy_successes, result.proxy_max_ms) == ("slow", 2, 3100)
+    assert store.reads == 0 and not created
+    text = ctrl.current_log_path().read_text(encoding="utf-8")
+    assert "passed=2/2 max_success_ms=3100" in text and "proxy_path=slow" in text
+    assert not any(s in text for s in ("127.0.0.1", "saved-password", "wlanusermac"))

@@ -7,6 +7,9 @@ from network.models import DetectionResult, NetworkStatus
 class Incidents:
     count: int = 0
     proxy_count: int = 0
+    proxy_attempts: int = 0
+    proxy_successes: int = 0
+    proxy_max_ms: int | None = None
     started: float | None = None
     proxy_started: float | None = None
     cause: str = ""
@@ -15,7 +18,13 @@ class Incidents:
 
     @property
     def summary(self):
-        return f"本次运行  断网 {self.count} 次   代理异常 {self.proxy_count} 次   {self.last}"
+        text = f"本次运行  断网 {self.count} 次   代理异常 {self.proxy_count} 次   {self.last}"
+        if self.proxy_attempts:
+            rate = self.proxy_successes / self.proxy_attempts
+            text += f"\n代理探测成功 {self.proxy_successes}/{self.proxy_attempts}（{rate:.1%}）"
+            if self.proxy_max_ms is not None:
+                text += f"   本轮最慢成功响应 {self.proxy_max_ms} ms"
+        return text
 
     def recover(self, now, logger, source):
         if self.cause and self.started is not None:
@@ -27,7 +36,12 @@ class Incidents:
         self.cause = ""
 
     def observe(self, result: DetectionResult, now, logger):
+        self.proxy_max_ms = None
         if result.status is NetworkStatus.CONNECTED:
+            if result.proxy_status != "skip":
+                self.proxy_attempts += result.proxy_attempts
+                self.proxy_successes += result.proxy_successes
+                self.proxy_max_ms = result.proxy_max_ms
             self.recover(now, logger, "direct")
             if result.proxy_status == "failed":
                 if self.proxy_started is None:
@@ -41,7 +55,7 @@ class Incidents:
                 return
             else:
                 if self.proxy_down and self.proxy_started is not None:
-                    if result.proxy_status == "ok":
+                    if result.proxy_status in ("ok", "slow"):
                         seconds = max(0, now - self.proxy_started)
                         self.last = f"上次代理恢复 {seconds:.1f} 秒"
                         logger.info("Proxy path recovered duration_s=%.1f", seconds)

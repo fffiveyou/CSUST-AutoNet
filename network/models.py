@@ -21,3 +21,6 @@ class DetectionResult:
     portal_url: str | None = field(default=None, repr=False)
     cause: str = ""
     proxy_status: str = "skip"
+    proxy_attempts: int = 0
+    proxy_successes: int = 0
+    proxy_max_ms: int | None = None

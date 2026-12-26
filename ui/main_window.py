@@ -588,8 +588,12 @@ class MainWindow(QMainWindow):
             self.status_label.setText("● 直连正常，代理待复检" if retry else "● 直连正常，代理路径异常")
             message = ("直连正常，系统代理路径检测失败。"
                        "请检查 Clash 是否运行、规则或节点是否可用。不会触发校园网认证。")
+        elif result.proxy_status == "slow":
+            self.status_label.setText("● 直连正常，代理响应较慢")
+            message = f"代理检测均通过，最慢响应 {result.proxy_max_ms} ms。无需重新认证。"
         elif result.proxy_status == "partial":
-            message = "直连正常，部分检测地址经代理不可用。可检查分流规则和节点。"
+            self.status_label.setText("● 直连正常，代理部分通过")
+            message = "仅部分地址经系统代理检测通过。可检查分流和线路延迟，无需重新认证。"
         elif result.cause == "adapter_event":
             self.status_label.setText("● 无线网卡近期有异常")
         elif result.cause == "wifi_connection":
