@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping
 
+from app.constants import MIN_CHECK_INTERVAL
 from app.state_machine import AppState, AuthenticationStateMachine, StateMachineResult
 from config.manager import ConfigManager, normalize_config
 from logutil.logger import setup_logging, today_log_path
@@ -76,7 +77,7 @@ class AppController:
         )
         self.logger.info("Application started")
         self.logger.info("Monitor interval: %s s; configured limit: %s s",
-                         min(60, int(self.config["monitor_interval"])), self.config["monitor_interval"])
+                         MIN_CHECK_INTERVAL, self.config["monitor_interval"])
 
     def load_password(self) -> tuple[str, str | None]:
         username = str(self.config.get("username", ""))
@@ -113,7 +114,7 @@ class AppController:
 
         self.logger.info("Settings saved")
         self.logger.info("Monitor interval: %s s; configured limit: %s s",
-                         min(60, int(self.config["monitor_interval"])), self.config["monitor_interval"])
+                         MIN_CHECK_INTERVAL, self.config["monitor_interval"])
         return SaveResult(dict(self.config), tuple(warnings))
 
     def current_log_path(self) -> Path:

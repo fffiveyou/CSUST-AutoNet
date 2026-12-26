@@ -97,6 +97,24 @@ def test_sensitive_fields_are_redacted() -> None:
     assert rendered.count("[REDACTED]") == 2
 
 
+def test_normal_monitor_interval_logged_at_start_and_save(tmp_path: Path) -> None:
+    manager = ConfigManager(tmp_path / "config.json")
+    manager.save(default_config() | {"monitor_interval": 360})
+    logs = tmp_path / "logs"
+    controller = AppController(
+        config_manager=manager,
+        credential_store=CredentialStore(FakeKeyring()),
+        autostart_manager=AutostartManager(FakeRegistry()),
+        logs_path=logs,
+        logger=setup_logging(logs, logger_name="test-monitor-interval"),
+    )
+    controller.save_settings(controller.config | {"monitor_interval": 120}, "")
+    log = controller.current_log_path().read_text(encoding="utf-8")
+    assert "Monitor interval: 30 s; configured limit: 360 s" in log
+    assert "Monitor interval: 30 s; configured limit: 120 s" in log
+    assert manager.load()["monitor_interval"] == 120
+
+
 def test_password_is_kept_in_keyring_not_config(tmp_path: Path) -> None:
     keyring = FakeKeyring()
     credentials = CredentialStore(keyring)
