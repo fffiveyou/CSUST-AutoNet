@@ -123,7 +123,8 @@ def test_auto_fuse_and_restart_from_zero(tmp_path):
     assert not any(v in log for v in ("saved-password", "wlanusermac", "student"))
 
 
-def test_offscreen_quick_check_and_single_auto_login(tmp_path, monkeypatch):
+@pytest.mark.parametrize("manual", [False, True], ids=["scheduled", "detect-button"])
+def test_offscreen_quick_check_and_single_auto_login(tmp_path, monkeypatch, manual):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
@@ -142,8 +143,11 @@ def test_offscreen_quick_check_and_single_auto_login(tmp_path, monkeypatch):
     ctrl.check_network = detect
     window._monitor_timer.start()
     try:
-        assert window.interval_spin.value() == 360 and window._monitor_timer.interval() == 60000
-        window._scheduled_detect()
+        assert window.interval_spin.value() == 360 and window._monitor_timer.interval() == 30000
+        if manual:
+            window.detect_button.click()
+        else:
+            window._scheduled_detect()
         for _ in range(700):
             QTest.qWait(10)
             if created and not window._authentication_running:
@@ -152,8 +156,10 @@ def test_offscreen_quick_check_and_single_auto_login(tmp_path, monkeypatch):
         assert len(created) == 1 and proxy.prepared == proxy.restored == 1
         assert window.incidents.count == 1 and window.incidents.started is None
         assert "断网 1 次" in window.stats_label.text()
-        assert window._monitor_timer.interval() == 60000
+        assert window._monitor_timer.interval() == 30000
         assert not window._quick_timer.isActive()
+        assert ctrl.config["monitor_interval"] == 360
+        assert "Automatic authentication state: CONNECTED" in ctrl.current_log_path().read_text(encoding="utf-8")
         failed = Result(Status.CONNECTED, 0, "ok", proxy_status="failed",
                         proxy_attempts=2, proxy_successes=0)
         slow = Result(Status.CONNECTED, 0, "ok", proxy_status="slow",

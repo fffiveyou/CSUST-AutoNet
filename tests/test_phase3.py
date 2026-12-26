@@ -263,13 +263,22 @@ def test_ui_receives_background_detection_result(tmp_path, monkeypatch) -> None:
         automatic_authentication_paused=False,
     )
     window._start_authentication = lambda *, automatic: automatic_calls.append(automatic)
-    window._active_check_manual = False
     window._network_check_completed(
         DetectionResult(NetworkStatus.AUTH_REQUIRED, 2, "portal confirmed")
     )
     assert automatic_calls == [True]
 
-    window._active_check_manual = True
+    # A confirmed portal must still respect both the switch and the failure pause.
+    window.auto_auth_check.setChecked(False)
+    window._network_check_completed(
+        DetectionResult(NetworkStatus.AUTH_REQUIRED, 2, "portal confirmed")
+    )
+    assert automatic_calls == [True]
+    window.auto_auth_check.setChecked(True)
+    window.controller.process_detection = lambda _detection: SimpleNamespace(
+        state=AppState.AUTH_STOPPED,
+        automatic_authentication_paused=True,
+    )
     window._network_check_completed(
         DetectionResult(NetworkStatus.AUTH_REQUIRED, 2, "portal confirmed")
     )
@@ -280,6 +289,7 @@ def test_ui_receives_background_detection_result(tmp_path, monkeypatch) -> None:
     window._apply_state_machine_result(stopped)
     window._configure_monitor_timer()
     assert window.retry_button.isEnabled()
+    assert window._monitor_timer.interval() == window.interval_spin.value() * 1000
     assert "网络监测继续运行" in window.monitor_label.text()
 
     not_authenticated = StateMachineResult(AppState.CONNECTED, 0, False, "already online", ())
